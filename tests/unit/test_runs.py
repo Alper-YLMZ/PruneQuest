@@ -61,6 +61,28 @@ def test_run_manager_get_run_details():
         assert details_path.run_id == "test_inspect_run"
 
 
+@pytest.mark.parametrize("filename, field", [("manifest.json", "checkpoint_directory"), ("results.json", "best_checkpoint")])
+@pytest.mark.parametrize("stored", ["absolute", "best", "runs/example/best"])
+def test_get_run_resolves_checkpoint_paths(tmp_path, filename, field, stored):
+    runs = tmp_path / "runs"
+    checkpoint = runs / "example" / "best"
+    checkpoint.mkdir(parents=True)
+    value = str(checkpoint) if stored == "absolute" else stored
+    (checkpoint.parent / filename).write_text(json.dumps({field: value}), encoding="utf-8")
+
+    assert RunManager.get_run("example", runs_root=str(runs)).best_checkpoint == str(checkpoint)
+
+
+def test_get_run_ignores_checkpoint_in_unrelated_working_directory(tmp_path, monkeypatch):
+    run = tmp_path / "archive" / "runs" / "example"
+    run.mkdir(parents=True)
+    (run / "manifest.json").write_text('{"checkpoint_directory": "runs/example/best"}', encoding="utf-8")
+    (tmp_path / "runs" / "example" / "best").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+
+    assert RunManager.get_run(str(run)).best_checkpoint is None
+
+
 def test_results_only_run_resolves_by_listed_id(tmp_path):
     run_dir = tmp_path / "archive"
     run_dir.mkdir()

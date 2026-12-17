@@ -7,6 +7,7 @@ and concurrent-run locking without heavy model dependencies.
 import os
 import json
 import time
+from pathlib import Path
 from typing import List, Optional, Dict, Any
 
 from filelock import FileLock, Timeout
@@ -190,6 +191,27 @@ class RunManager:
 
         return runs
 
+    @staticmethod
+    def _resolve_checkpoint(run_dir: str, stored: Optional[str]) -> Optional[str]:
+        if not stored:
+            return None
+
+        run = Path(run_dir)
+        path = Path(stored)
+        candidate = run / path
+        if os.path.exists(candidate):
+            return str(candidate)
+        if path.is_absolute() or ".." in path.parts:
+            return None
+
+        # Some runs record the output directory too (e.g. runs/example/best).
+        # Only accept a rebased path inside this run, independent of the caller's cwd.
+        for parent in run.parents:
+            candidate = parent / path
+            if run in candidate.parents and os.path.exists(candidate):
+                return str(candidate)
+        return None
+
     @classmethod
     def get_run(cls, run_id_or_path: str, runs_root: str = "runs") -> RunDetails:
         """
@@ -242,8 +264,6 @@ class RunManager:
         comp_pct = res.get("parameters_pruned_pct", round((pruned_p / orig_p * 100), 2) if orig_p > 0 else 0.0)
 
         best_ckpt = manifest_data.get("checkpoint_directory") or res.get("best_checkpoint")
-        if best_ckpt and not os.path.isabs(best_ckpt):
-            best_ckpt = os.path.join(run_dir, best_ckpt)
 
         return RunDetails(
             run_id=run_id,
@@ -263,7 +283,7 @@ class RunManager:
             baseline_accuracy=res.get("baseline_accuracy", 0.0),
             final_accuracy=res.get("final_accuracy", 0.0),
             accuracy_retention_pct=res.get("accuracy_retention_pct", 100.0),
-            best_checkpoint=best_ckpt if (best_ckpt and os.path.exists(best_ckpt)) else None,
+            best_checkpoint=cls._resolve_checkpoint(run_dir, best_ckpt),
             reload_verified=res.get("reload_verified", False),
             elapsed_time_sec=res.get("elapsed_time_sec", 0.0),
             created_at=manifest_data.get("timestamp") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(os.path.getmtime(run_dir))),
