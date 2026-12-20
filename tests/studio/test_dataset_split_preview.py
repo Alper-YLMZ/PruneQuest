@@ -94,3 +94,24 @@ def test_huggingface_preview_uses_split_for_schema_and_rows(client):
     assert response.status_code == 200
     assert response.json()["samples"][0]["raw_input"] == "test question"
     assert response.json()["samples"][0]["target"] == "test answer"
+
+
+@pytest.mark.parametrize(
+    ("row_count", "expected_warnings"),
+    [
+        (1000, []),
+        (1001, ["Sampled split counts: based on 1,000 inspected rows, not the full dataset."]),
+    ],
+)
+def test_validation_labels_sampled_split_counts(client, tmp_path, row_count, expected_warnings):
+    path = tmp_path / "dataset.jsonl"
+    with path.open("w", encoding="utf-8") as stream:
+        for i in range(row_count):
+            stream.write(json.dumps({"problem": f"What is {i}+{i}?", "solution": f"#### {2 * i}"}) + "\n")
+
+    response = client.post("/api/v1/datasets/validate", json={"source": str(path)})
+    assert response.status_code == 200
+    result = response.json()
+    assert result["valid"]
+    assert result["summary"]["partition_counts"]["dev"] == 500
+    assert [warning for warning in result["warnings"] if warning.startswith("Sampled split counts:")] == expected_warnings
