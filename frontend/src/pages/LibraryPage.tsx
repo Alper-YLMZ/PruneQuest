@@ -25,6 +25,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ onNavigate }) => {
   const [comparisonResult, setComparisonResult] = useState<any | null>(null);
   const [comparing, setComparing] = useState<boolean>(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const incompatible = comparisonResult?.is_compatible === false;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -162,6 +163,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ onNavigate }) => {
               {comparisonResult.run_b.run_id}
             </h2>
             <button
+              aria-label="Close comparison"
               onClick={() => setComparisonResult(null)}
               className="text-stone-400 hover:text-stone-600"
             >
@@ -229,8 +231,17 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ onNavigate }) => {
             </div>
           </div>
 
-          <div className="bg-sage-50 border border-sage-200 p-3 rounded-xl text-xs text-sage-900 space-y-1">
-            <span className="font-bold">Delta Summary:</span>
+          <div
+            role="status"
+            className={`border p-3 rounded-xl text-xs space-y-1 ${
+              incompatible
+                ? 'bg-amber-50 border-amber-300 text-amber-900'
+                : 'bg-sage-50 border-sage-200 text-sage-900'
+            }`}
+          >
+            <span className="font-bold">
+              {incompatible ? 'Incompatible runs — Delta Summary for reference only' : 'Delta Summary:'}
+            </span>
             <p>
               Compression Difference:{' '}
               <span className="font-semibold">{comparisonResult.compression_diff_pct}%</span> •
@@ -328,6 +339,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ onNavigate }) => {
                     <td className="py-3 px-3">
                       <input
                         type="checkbox"
+                        aria-label={`Select run ${run.run_id} for comparison`}
                         checked={selectedForCompare.includes(run.run_id)}
                         onChange={() => handleToggleCompare(run.run_id)}
                         className="rounded accent-sage-700 cursor-pointer"
