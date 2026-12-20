@@ -183,6 +183,33 @@ def test_run_manager_compare_runs():
         assert any("Incompatible benchmarks" in note for note in cmp_incompat.compatibility_notes)
 
 
+@pytest.mark.parametrize(
+    ("left", "right", "compatible"),
+    [
+        ("data/A.jsonl", "data/A.jsonl", True),
+        ("data/A.jsonl", "data/a.jsonl", False),
+        (None, "data/a.jsonl", True),
+        ("data/A.jsonl", None, True),
+    ],
+)
+def test_compare_custom_dataset_sources(tmp_path, left, right, compatible):
+    for name, filename, source in (("a", "manifest.json", left), ("b", "results.json", right)):
+        run = tmp_path / name
+        run.mkdir()
+        artifact = {"benchmark": "custom"}
+        if source is not None:
+            artifact["dataset"] = {"source": source}
+        (run / filename).write_text(json.dumps(artifact), encoding="utf-8")
+
+    result = RunManager.compare_runs("a", "b", runs_root=str(tmp_path))
+
+    assert result.is_compatible is compatible
+    assert result.compatibility_notes == (
+        [] if compatible else ["Incompatible dataset sources. Scores cannot be directly compared."]
+    )
+    assert "_dataset_source" not in result.to_dict()["run_b"]
+
+
 def test_run_manager_logs():
     with tempfile.TemporaryDirectory() as tmpdir:
         create_mock_run(tmpdir, "run_logs_test")

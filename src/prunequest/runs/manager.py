@@ -258,6 +258,13 @@ class RunManager:
         resumable = manifest_data.get("resumable", status in ("running", "interrupted"))
 
         res = results_data or manifest_data.get("results") or {}
+        dataset_source = None
+        for record in (manifest_data, results_data, manifest_data.get("results")):
+            dataset = record.get("dataset") if isinstance(record, dict) else None
+            source = dataset.get("source") if isinstance(dataset, dict) else None
+            if isinstance(source, str) and source.strip():
+                dataset_source = source
+                break
         orig_p = res.get("original_parameters", 0)
         final_p = res.get("final_parameters", orig_p)
         pruned_p = res.get("parameters_pruned", max(0, orig_p - final_p))
@@ -296,6 +303,7 @@ class RunManager:
             resolved_config_path=os.path.join(run_dir, "resolved_config.yaml") if os.path.exists(os.path.join(run_dir, "resolved_config.yaml")) else None,
             stopping_reason=res.get("stopping_reason"),
             metadata=manifest_data,
+            _dataset_source=dataset_source,
         )
 
     @classmethod
@@ -312,6 +320,10 @@ class RunManager:
         if a.benchmark.lower() != b.benchmark.lower():
             is_compatible = False
             notes.append(f"Incompatible benchmarks: '{a.benchmark}' vs '{b.benchmark}'. Scores cannot be directly compared.")
+
+        elif a._dataset_source and b._dataset_source and a._dataset_source != b._dataset_source:
+            is_compatible = False
+            notes.append("Incompatible dataset sources. Scores cannot be directly compared.")
 
         if a.model_id.lower() != b.model_id.lower():
             notes.append(f"Different base models: '{a.model_id}' vs '{b.model_id}'.")
