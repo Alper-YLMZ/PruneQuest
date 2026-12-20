@@ -4,10 +4,13 @@ Tests offline report regeneration, Markdown formats, CSV candidate history,
 and true non-dominated Pareto frontier computations.
 """
 
+import csv
 import os
 import json
+import sqlite3
 import tempfile
 from prunequest.runs import RunManager
+from prunequest.core.tracking import ensure_iterations_schema
 from prunequest.reporting import UnifiedReportGenerator
 from tests.fixtures.runs import create_mock_run
 
@@ -78,6 +81,57 @@ def test_events_fallback_survives_a_malformed_line():
             detailed_content = f.read()
         assert "`cand_1`" in detailed_content
         assert "`cand_2`" in detailed_content
+
+
+def test_offline_report_recovers_legacy_joint_trials():
+    # Legacy Joint trackers can have trials but no canonical iterations table.
+    with tempfile.TemporaryDirectory() as tmpdir:
+        run_dir = create_mock_run(tmpdir, "joint_trials")
+        db_path = os.path.join(run_dir, "experiments.db")
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("""
+                CREATE TABLE trials (
+                    trial_id TEXT PRIMARY KEY, action_type TEXT,
+                    params_before INTEGER, params_after INTEGER, param_retention_pct REAL,
+                    accuracy REAL, accuracy_retention_pct REAL, status TEXT,
+                    rejection_reason TEXT, checkpoint_path TEXT, created_at REAL
+                )
+            """)
+            conn.executemany("INSERT INTO trials VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+                ("joint_second", "Block", 950000, 900000, 90.0, 0.85, 94.4, "rejected", "retention", "", 2.0),
+                ("joint_first", "Width", 1000000, 950000, 95.0, 0.895, 99.4, "accepted", "", "best", 1.0),
+            ])
+
+        run_details = RunManager.get_run(run_dir)
+        reports = UnifiedReportGenerator.generate_all_reports(run_details)
+        with open(reports["detailed"], encoding="utf-8") as f:
+            detailed = f.read()
+        assert detailed.index("`joint_first` | Width") < detailed.index("`joint_second` | Block")
+        assert "`cand_1`" not in detailed
+        with open(reports["history_csv"], encoding="utf-8", newline="") as f:
+            first, second = csv.DictReader(f)
+        assert first["iteration_id"] == "joint_first"
+        assert first["status"] == "accepted"
+        assert first["checkpoint_path"] == "best"
+        assert float(first["accuracy"]) == 0.895
+        assert second["iteration_id"] == "joint_second"
+        assert second["status"] == "rejected"
+        assert second["rejection_reason"] == "retention"
+
+        # An empty iterations table also falls back; a populated one takes precedence.
+        with sqlite3.connect(db_path) as conn:
+            ensure_iterations_schema(conn)
+        assert [
+            row["iteration_id"] for row in UnifiedReportGenerator._extract_candidate_records(run_details)
+        ] == ["joint_first", "joint_second"]
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("""
+                INSERT INTO iterations (iteration_id, operation_description, timestamp)
+                VALUES ('canonical', 'Canonical action', '2026-01-01T00:00:00Z')
+            """)
+        records = UnifiedReportGenerator._extract_candidate_records(run_details)
+        assert [row["iteration_id"] for row in records] == ["canonical"]
+        assert records[0]["operation_description"] == "Canonical action"
 
 
 def test_candidate_descriptions_cannot_split_report_table_rows():

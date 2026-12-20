@@ -71,27 +71,35 @@ class UnifiedReportGenerator:
             try:
                 with sqlite3.connect(db_path) as conn:
                     conn.row_factory = sqlite3.Row
-                    cursor = conn.cursor()
-                    cursor.execute("SELECT * FROM iterations ORDER BY timestamp ASC")
-                    for r in cursor.fetchall():
-                        records.append(dict(r))
-                    if not records:
-                        cursor.execute("SELECT * FROM trials ORDER BY created_at ASC")
-                        for r in cursor.fetchall():
-                            row = dict(r)
+                    tables = {
+                        row["name"]
+                        for row in conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type = 'table' "
+                            "AND name IN ('iterations', 'trials')"
+                        )
+                    }
+                    if "iterations" in tables:
+                        records.extend(
+                            dict(row) for row in conn.execute("SELECT * FROM iterations ORDER BY timestamp ASC")
+                        )
+                    if not records and "trials" in tables:
+                        for row in conn.execute("SELECT * FROM trials ORDER BY created_at ASC"):
+                            row = dict(row)
                             records.append({
                                 "iteration_id": row.get("trial_id"),
                                 "pruning_type": row.get("action_type"),
+                                "operation_description": row.get("action_type"),
                                 "params_before": row.get("params_before"),
                                 "params_after": row.get("params_after"),
                                 "param_retention_pct": row.get("param_retention_pct"),
                                 "accuracy": row.get("accuracy"),
                                 "accuracy_retention_pct": row.get("accuracy_retention_pct"),
                                 "status": row.get("status"),
+                                "rejection_reason": row.get("rejection_reason"),
                                 "checkpoint_path": row.get("checkpoint_path"),
                                 "timestamp": row.get("created_at"),
                             })
-            except Exception:
+            except sqlite3.Error:
                 pass
 
         # If no SQLite records, parse from events.jsonl
