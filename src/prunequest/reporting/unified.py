@@ -145,7 +145,7 @@ class UnifiedReportGenerator:
                     "params_after": run_details.final_parameters,
                     "accuracy": run_details.final_accuracy,
                     "accuracy_retention_pct": run_details.accuracy_retention_pct,
-                    "status": "accepted",
+                    "status": "summary",
                     "operation_description": f"Optimized via {run_details.strategy.upper()}",
                 },
             ]
@@ -228,6 +228,13 @@ model = AutoModelForCausalLM.from_pretrained(model_path, torch_dtype="auto", dev
 
         rows_str = "\n".join(table_rows) if table_rows else "| None | — | — | — | — | — |"
 
+        if records and not any(r.get("status") == "summary" for r in records):
+            accepted = sum(r.get("status") == "accepted" for r in records)
+            rejected = sum(r.get("status") == "rejected" for r in records)
+            full_evaluations = accepted + rejected
+        else:
+            full_evaluations = accepted = rejected = "Unavailable (no candidate history)"
+
         content = f"""# PruneQuest — Detailed Experiment Report
 
 ## 1. Experiment Metadata
@@ -245,9 +252,9 @@ model = AutoModelForCausalLM.from_pretrained(model_path, torch_dtype="auto", dev
 ---
 
 ## 2. Optimizer Efficiency Accounting
-- **Actual Full Evaluations Executed:** {len([r for r in records if r.get('status') in ('accepted', 'rejected')])}
-- **Accepted Pruning Operations:** {len([r for r in records if r.get('status') == 'accepted'])}
-- **Rejected Candidates (Rolled Back):** {len([r for r in records if r.get('status') == 'rejected'])}
+- **Actual Full Evaluations Executed:** {full_evaluations}
+- **Accepted Pruning Operations:** {accepted}
+- **Rejected Candidates (Rolled Back):** {rejected}
 - **Parameters Pruned:** {run.parameters_pruned:,} ({run.compression_pct:.2f}%)
 
 ---
@@ -312,9 +319,11 @@ model = AutoModelForCausalLM.from_pretrained(model_path, torch_dtype="auto", dev
 
         # 1. Accuracy vs Parameters
         plt.figure(figsize=(8, 4.8))
-        acc_pts = df[df["status"].isin(["accepted", "baseline"])].sort_values("params_after", ascending=False)
+        summary_only = df["status"].eq("summary").any()
+        acc_pts = df[df["status"].isin(["accepted", "baseline", "summary"])].sort_values("params_after", ascending=False)
         if not acc_pts.empty:
-            plt.plot(acc_pts["params_after"] / 1e6, acc_pts["accuracy"] * 100, "o-", color="#2e7d32", linewidth=2, label="Accepted Checkpoints")
+            label = "Baseline and Optimized Result" if summary_only else "Accepted Checkpoints"
+            plt.plot(acc_pts["params_after"] / 1e6, acc_pts["accuracy"] * 100, "o-", color="#2e7d32", linewidth=2, label=label)
         plt.title(f"Accuracy vs. Parameters — {run.model_id.split('/')[-1]}", fontsize=12, fontweight="bold")
         plt.xlabel("Parameters (Millions)", fontsize=11)
         plt.ylabel(f"{run.benchmark.upper()} Accuracy (%)", fontsize=11)
@@ -332,7 +341,8 @@ model = AutoModelForCausalLM.from_pretrained(model_path, torch_dtype="auto", dev
             plt.figure(figsize=(8, 4.8))
             all_p = [r["params_after"] / 1e6 for r in records]
             all_a = [r["accuracy"] * 100 for r in records]
-            plt.scatter(all_p, all_a, color="#9e9e9e", alpha=0.6, label="Explored Candidates")
+            label = "Summary Results" if summary_only else "Explored Candidates"
+            plt.scatter(all_p, all_a, color="#9e9e9e", alpha=0.6, label=label)
 
             par_p = [r["params_after"] / 1e6 for r in pareto_points]
             par_a = [r["accuracy"] * 100 for r in pareto_points]

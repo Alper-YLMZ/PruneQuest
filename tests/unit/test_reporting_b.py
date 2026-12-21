@@ -81,6 +81,9 @@ def test_events_fallback_survives_a_malformed_line():
             detailed_content = f.read()
         assert "`cand_1`" in detailed_content
         assert "`cand_2`" in detailed_content
+        assert "**Actual Full Evaluations Executed:** 2" in detailed_content
+        assert "**Accepted Pruning Operations:** 1" in detailed_content
+        assert "**Rejected Candidates (Rolled Back):** 1" in detailed_content
 
 
 def test_offline_report_recovers_legacy_joint_trials():
@@ -198,6 +201,29 @@ def test_offline_report_regeneration():
         with open(reports["history_csv"], "r", encoding="utf-8") as f:
             csv_content = f.read()
         assert "iteration_id" in csv_content
+
+
+def test_results_without_history_do_not_count_as_candidate_decisions():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        run_dir = create_mock_run(tmpdir, "summary_only_run")
+        os.remove(os.path.join(run_dir, "events.jsonl"))
+
+        run_details = RunManager.get_run(run_dir)
+        reports = UnifiedReportGenerator.generate_all_reports(run_details)
+        with open(reports["detailed"], encoding="utf-8") as f:
+            detailed = f.read()
+
+        unavailable = "Unavailable (no candidate history)"
+        assert f"**Actual Full Evaluations Executed:** {unavailable}" in detailed
+        assert f"**Accepted Pruning Operations:** {unavailable}" in detailed
+        assert f"**Rejected Candidates (Rolled Back):** {unavailable}" in detailed
+        assert "`best` | Optimized via JOINT" in detailed
+        with open(reports["history_csv"], encoding="utf-8", newline="") as f:
+            assert [
+                (r["iteration_id"], r["status"]) for r in csv.DictReader(f)
+            ] == [("baseline", "baseline"), ("best", "summary")]
+        assert os.path.isfile(reports["accuracy_plot"])
+        assert os.path.isfile(reports["pareto_plot"])
 
 
 def test_summary_omits_unavailable_checkpoint_loading() -> None:
