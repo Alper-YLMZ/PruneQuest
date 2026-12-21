@@ -82,18 +82,18 @@ export const ResultsPage: React.FC<ResultsPageProps> = ({ runId, onNavigate }) =
     return () => controller.abort();
   }, [runId]);
 
-  const bestCheckpointPath = details?.best_checkpoint || `${details?.run_dir}/best`;
+  const bestCheckpointPath = details?.best_checkpoint;
 
-  const pythonSnippet = `from transformers import AutoModelForCausalLM, AutoTokenizer
+  const pythonSnippet = bestCheckpointPath ? `from transformers import AutoModelForCausalLM, AutoTokenizer
 
-checkpoint_path = "${bestCheckpointPath}"
+checkpoint_path = ${JSON.stringify(bestCheckpointPath)}
 tokenizer = AutoTokenizer.from_pretrained(checkpoint_path)
 model = AutoModelForCausalLM.from_pretrained(
     checkpoint_path,
     device_map="auto",
     torch_dtype="auto"
 )
-`;
+` : '';
 
   const handleCopySnippet = () => {
     navigator.clipboard.writeText(pythonSnippet);
@@ -102,6 +102,7 @@ model = AutoModelForCausalLM.from_pretrained(
   };
 
   const handleCopyPath = () => {
+    if (!bestCheckpointPath) return;
     navigator.clipboard.writeText(bestCheckpointPath);
     setCopiedPath(true);
     setTimeout(() => setCopiedPath(false), 2000);
@@ -322,44 +323,48 @@ model = AutoModelForCausalLM.from_pretrained(
       </div>
 
       {/* Deployment & Checkpoint Card */}
-      <div className="bg-white border border-surface-border rounded-2xl p-6 shadow-sm space-y-4">
-        <div className="flex items-center justify-between">
-          <div>
-            <h2 className="text-sm font-bold text-stone-900">Verified Hugging Face Checkpoint</h2>
-            <p className="text-xs text-stone-500">
-              Directly loadable with AutoModelForCausalLM without custom code
-            </p>
-          </div>
-          <button
-            onClick={handleCopyPath}
-            className="inline-flex items-center gap-1.5 text-xs text-sage-800 bg-sage-100 hover:bg-sage-200 px-3 py-1.5 rounded-lg font-medium transition-colors"
-          >
-            <Copy className="w-3.5 h-3.5" />
-            <span>{copiedPath ? 'Path Copied!' : 'Copy Path'}</span>
-          </button>
-        </div>
-
-        <div className="bg-surface-100 border border-surface-border rounded-xl p-3 font-mono text-xs text-stone-800 break-all select-all">
-          {bestCheckpointPath}
-        </div>
-
-        {/* Python Snippet */}
-        <div className="space-y-2 pt-2">
+      {bestCheckpointPath ? (
+        <div className="bg-white border border-surface-border rounded-2xl p-6 shadow-sm space-y-4">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-stone-700">Python Loading Snippet</span>
+            <div>
+              <h2 className="text-sm font-bold text-stone-900">Verified Hugging Face Checkpoint</h2>
+              <p className="text-xs text-stone-500">
+                Directly loadable with AutoModelForCausalLM without custom code
+              </p>
+            </div>
             <button
-              onClick={handleCopySnippet}
-              className="text-xs text-sage-700 hover:text-sage-900 font-semibold inline-flex items-center gap-1"
+              onClick={handleCopyPath}
+              className="inline-flex items-center gap-1.5 text-xs text-sage-800 bg-sage-100 hover:bg-sage-200 px-3 py-1.5 rounded-lg font-medium transition-colors"
             >
-              <Copy className="w-3 h-3" />
-              <span>{copiedSnippet ? 'Copied to Clipboard!' : 'Copy Snippet'}</span>
+              <Copy className="w-3.5 h-3.5" />
+              <span>{copiedPath ? 'Path Copied!' : 'Copy Path'}</span>
             </button>
           </div>
-          <pre className="bg-stone-900 text-stone-100 p-4 rounded-xl text-xs font-mono overflow-x-auto leading-relaxed">
-            {pythonSnippet}
-          </pre>
+
+          <div className="bg-surface-100 border border-surface-border rounded-xl p-3 font-mono text-xs text-stone-800 break-all select-all">
+            {bestCheckpointPath}
+          </div>
+
+          {/* Python Snippet */}
+          <div className="space-y-2 pt-2">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-stone-700">Python Loading Snippet</span>
+              <button
+                onClick={handleCopySnippet}
+                className="text-xs text-sage-700 hover:text-sage-900 font-semibold inline-flex items-center gap-1"
+              >
+                <Copy className="w-3 h-3" />
+                <span>{copiedSnippet ? 'Copied to Clipboard!' : 'Copy Snippet'}</span>
+              </button>
+            </div>
+            <pre className="bg-stone-900 text-stone-100 p-4 rounded-xl text-xs font-mono overflow-x-auto leading-relaxed">
+              {pythonSnippet}
+            </pre>
+          </div>
         </div>
-      </div>
+      ) : (
+        <p className="text-sm text-stone-600">No best checkpoint is available for this run.</p>
+      )}
 
       {/* Pareto Frontier Checkpoints (#81) */}
       {frontier.length > 0 && (
