@@ -58,7 +58,8 @@ class JointExperimentTracker:
                     elapsed_time_sec REAL,
                     created_at REAL,
                     benchmark TEXT,
-                    benchmark_metric TEXT
+                    benchmark_metric TEXT,
+                    block_idx INTEGER
                 )
             """)
             columns = {row[1] for row in cursor.execute("PRAGMA table_info(trials)")}
@@ -66,6 +67,8 @@ class JointExperimentTracker:
                 cursor.execute("ALTER TABLE trials ADD COLUMN benchmark TEXT")
             if "benchmark_metric" not in columns:
                 cursor.execute("ALTER TABLE trials ADD COLUMN benchmark_metric TEXT")
+            if "block_idx" not in columns:
+                cursor.execute("ALTER TABLE trials ADD COLUMN block_idx INTEGER")
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS metadata (
                     key TEXT PRIMARY KEY,
@@ -117,13 +120,20 @@ class JointExperimentTracker:
                 if self.metric_name:
                     query += " AND (benchmark_metric IS NULL OR benchmark_metric = ?)"
                     params += (self.metric_name,)
-            query += " ORDER BY created_at ASC"
+            query += " ORDER BY created_at ASC, rowid ASC"
             cursor.execute(query, params)
             for row in cursor.fetchall():
                 rec = dict(row)
                 self.records.append(rec)
-                if rec.get("status") == "accepted":
+                status = rec.get("status")
+                if status == "accepted":
                     self.update_pareto_frontier(rec)
+                    if rec.get("action_type") == "joint":
+                        self.record_joint_evaluation_savings()
+                if status in {"accepted", "rejected_retention"}:
+                    self.record_full_evaluation()
+                elif status == "rejected_screen":
+                    self.record_screening_rejection_savings()
 
     def log_trial(self, record: Dict[str, Any]):
         """Records a trial into memory and SQLite."""
@@ -148,8 +158,8 @@ class JointExperimentTracker:
                     params_before, params_after, params_removed, param_retention_pct,
                     screening_loss, accuracy, accuracy_retention_pct,
                     status, rejection_reason, checkpoint_path,
-                    elapsed_time_sec, created_at, benchmark, benchmark_metric
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    elapsed_time_sec, created_at, benchmark, benchmark_metric, block_idx
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 record.get("trial_id", f"trial_{len(self.records)}"),
                 record.get("iteration", 0),
@@ -169,6 +179,7 @@ class JointExperimentTracker:
                 time.time(),
                 record.get("benchmark"),
                 record.get("benchmark_metric"),
+                record.get("block_idx"),
             ))
             # Mirror into canonical `iterations` table for UnifiedReportGenerator parity
             now_iso = datetime.now(timezone.utc).isoformat()
@@ -193,7 +204,7 @@ class JointExperimentTracker:
                 record.get("params_after", 0),
                 record.get("params_removed", 0),
                 record.get("param_retention_pct", 100.0),
-                "validation",
+                record.get("stage", "validation"),
                 0,
                 0,
                 record.get("accuracy", 0.0),

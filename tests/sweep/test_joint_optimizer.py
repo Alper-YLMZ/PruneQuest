@@ -2,6 +2,7 @@
 Unit tests for Joint Incremental Pruning Optimizer (JIPO) and Full Sweep Engine.
 """
 
+import sqlite3
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 import pytest
@@ -103,6 +104,11 @@ def test_joint_and_fallback_reject_nonfinite_candidates(tmp_path, loss):
         evaluate.assert_not_called()
         assert screen.call_count >= 2
     assert optimizer.tracker.get_summary_metrics()["evaluations_saved_by_screening"] >= 2
+    reloaded = JointExperimentTracker(str(tmp_path))
+    rejected = [r for r in reloaded.records if r["status"] == "rejected_screen"]
+    assert {r["action_type"] for r in rejected} >= {"joint", "flap_only"}
+    assert all(r["screening_loss"] is None for r in rejected)
+    assert all(r["rejection_reason"] == "Screening loss is non-finite" for r in rejected)
 
 
 @pytest.mark.parametrize("loss", [None, float("nan"), float("inf"), -float("inf")])
@@ -255,6 +261,7 @@ def test_joint_optimizer_block_failure_lock_and_cumulative_flap(tmp_path):
         output_dir=str(tmp_path / "sweep_run_fallback"),
         pruning=JointPruningConfig(
             max_iterations=2,
+            max_consecutive_block_failures=1,
             initial_flap_ratio=0.05,
             retention=0.95,
             min_remaining_layers=2,
@@ -314,10 +321,15 @@ def test_joint_optimizer_block_failure_lock_and_cumulative_flap(tmp_path):
     accepted_trials = [r for r in optimizer.tracker.records if r.get("status") == "accepted" and r.get("action_type") != "baseline"]
     assert len(accepted_trials) == 2
     assert accepted_trials[0]["params_removed"] > 0
-    assert accepted_trials[1]["params_removed"] > accepted_trials[0]["params_removed"]
+    first, second = accepted_trials
+    assert first["params_before"] == optimizer.baseline_params
+    assert second["params_before"] == first["params_after"]
+    for trial in accepted_trials:
+        assert trial["params_removed"] == trial["params_before"] - trial["params_after"]
+    assert second["params_after"] < first["params_after"]
 
 
-def test_joint_optimizer_resume(tmp_path):
+def test_joint_optimizer_resume(tmp_path, monkeypatch):
     ckpt_dir = tmp_path / "checkpoints" / "flap_only_iter_1"
     ckpt_dir.mkdir(parents=True)
     (ckpt_dir / "model.safetensors").touch()
@@ -335,6 +347,7 @@ def test_joint_optimizer_resume(tmp_path):
         output_dir=str(tmp_path),
         pruning=JointPruningConfig(
             max_iterations=2,
+            max_consecutive_block_failures=1,
             initial_flap_ratio=0.05,
             retention=0.95,
             min_remaining_layers=2,
@@ -403,6 +416,7 @@ def test_joint_optimizer_resume(tmp_path):
     optimizer.cached_flap_scores = {i: torch.arange(64, dtype=torch.float32) for i in range(4)}
     optimizer.profiles_valid = True
 
+    monkeypatch.setattr(optimizer, "_refresh_profiles", lambda: None)
     dummy_reloaded_model = DummyModel(num_layers=4, hidden_size=32, intermediate_size=56)
 
     with patch("transformers.AutoModelForCausalLM.from_pretrained", return_value=dummy_reloaded_model):
@@ -417,3 +431,224 @@ def test_joint_optimizer_resume(tmp_path):
     assert summary["status"] == "completed"
     assert optimizer.block_pruning_exhausted is True
     assert any(r["iteration"] == 2 for r in optimizer.tracker.records)
+
+
+@pytest.mark.parametrize("reject_at", ["screen", "retention"])
+def test_rejected_fallback_trial_persists_counts_before_rollback(tmp_path, monkeypatch, reject_at):
+    cfg = JointSweepConfig(output_dir=str(tmp_path), pruning=JointPruningConfig(retention=0.95))
+    cfg.model.device = "cpu"
+    optimizer = JointIncrementalOptimizer(cfg)
+    model = DummyModel(num_layers=3, hidden_size=4, intermediate_size=8)
+    model.embedding = nn.Embedding(11, 4)
+    optimizer.model = model
+    optimizer.baseline_accuracy = 0.8
+    optimizer.baseline_loss = 1.0
+    before = sum(p.numel() for p in model.parameters())
+    removed = sum(p.numel() for p in model.model.layers[1].parameters())
+    optimizer.baseline_params = before
+
+    candidate = JointCandidate(
+        candidate_type="block_only", block_idx=1, plan=None, estimated_params_removed=1,
+    )
+    monkeypatch.setattr(optimizer, "_propose_candidates", lambda: {"block_only": candidate})
+    monkeypatch.setattr(optimizer, "_get_screening_loss_threshold", lambda: 1.5)
+    loss = 2.0 if reject_at == "screen" else 1.0
+    monkeypatch.setattr("prunequest.sweep.optimizer.ProxyScreeningEvaluator.evaluate_loss",
+                        lambda *args, **kwargs: SimpleNamespace(loss=loss))
+    evaluate = MagicMock(return_value=SimpleNamespace(accuracy=0.4, total_time_sec=0.1))
+    monkeypatch.setattr(optimizer, "_evaluate_benchmark", evaluate)
+    monkeypatch.setattr("prunequest.sweep.optimizer.CheckpointValidator.validate",
+                        lambda *args, **kwargs: (True, "OK"))
+
+    result = optimizer.optimize(max_iterations=1, resume=False)
+
+    assert sum(p.numel() for p in model.parameters()) == before
+    reloaded = JointExperimentTracker(str(tmp_path))
+    trials = [r for r in reloaded.records if r["action_type"] == "block_only"]
+    assert len(trials) == 1
+    trial = trials[0]
+    assert trial["status"] == f"rejected_{reject_at}"
+    assert trial["trial_id"] == "iter_1_block_only"
+    assert trial["parent_id"] == "baseline"
+    assert trial["params_before"] == before
+    assert trial["params_after"] == before - removed
+    assert trial["params_removed"] == removed
+    assert trial["param_retention_pct"] == pytest.approx(100 * (before - removed) / before)
+    assert trial["screening_loss"] == loss
+    assert trial["rejection_reason"]
+    assert not trial["checkpoint_path"]
+    assert result["metrics"]["accepted_trials"] == 1
+    assert result["best_checkpoint"]["trial_id"] == "baseline"
+
+    with sqlite3.connect(reloaded.db_path) as conn:
+        stage = conn.execute("SELECT stage FROM iterations WHERE iteration_id = ?", (trial["trial_id"],)).fetchone()
+    if reject_at == "screen":
+        evaluate.assert_not_called()
+        assert stage == ("screening",)
+    else:
+        evaluate.assert_called_once()
+        assert stage == ("validation",)
+        assert trial["accuracy"] == pytest.approx(0.4)
+        assert trial["accuracy_retention_pct"] == pytest.approx(50.0)
+        assert trial["elapsed_time_sec"] == pytest.approx(0.1)
+
+
+@pytest.mark.parametrize("status", ["rejected_screen", "rejected_retention", "accepted"])
+def test_joint_trial_accounts_for_entire_model_before_rollback(tmp_path, monkeypatch, status):
+    cfg = JointSweepConfig(output_dir=str(tmp_path), pruning=JointPruningConfig(retention=0.95))
+    cfg.model.device = "cpu"
+    optimizer = JointIncrementalOptimizer(cfg)
+    model = DummyModel(num_layers=3, hidden_size=4, intermediate_size=8)
+    model.embedding = nn.Embedding(11, 4)
+    model.model.layers[2].extra = nn.Linear(4, 3, bias=False)
+    optimizer.model = model
+    optimizer.baseline_accuracy = 0.8
+    optimizer.baseline_loss = 1.0
+    before = sum(p.numel() for p in model.parameters())
+    removed = sum(p.numel() for p in model.model.layers[1].parameters())
+    optimizer.baseline_params = before
+    candidate = JointCandidate(
+        candidate_type="joint", block_idx=1, plan=None, estimated_params_removed=1,
+    )
+    monkeypatch.setattr(optimizer, "_propose_candidates", lambda: {"joint": candidate})
+    monkeypatch.setattr(optimizer, "_get_screening_loss_threshold", lambda: 1.5)
+    loss = 2.0 if status == "rejected_screen" else 1.0
+    monkeypatch.setattr(
+        "prunequest.sweep.optimizer.ProxyScreeningEvaluator.evaluate_loss",
+        lambda *args, **kwargs: SimpleNamespace(loss=loss),
+    )
+    accuracy = 0.8 if status == "accepted" else 0.4
+    monkeypatch.setattr(
+        optimizer, "_evaluate_benchmark",
+        lambda: SimpleNamespace(accuracy=accuracy, total_time_sec=0.1),
+    )
+    monkeypatch.setattr("prunequest.sweep.optimizer.CheckpointExporter.export_model", lambda *a, **kw: None)
+    monkeypatch.setattr("prunequest.sweep.optimizer.CheckpointValidator.validate", lambda *a, **kw: (True, "OK"))
+    optimizer.optimize(max_iterations=1, resume=False)
+
+    [trial] = [r for r in JointExperimentTracker(str(tmp_path)).records if r["action_type"] == "joint"]
+    assert trial["status"] == status
+    assert trial["params_before"] == before
+    assert trial["params_after"] == before - removed
+    assert trial["params_removed"] == removed
+    actual = before - removed if status == "accepted" else before
+    assert sum(p.numel() for p in model.parameters()) == actual
+
+
+def test_baseline_only_resume_preserves_rejected_layer(tmp_path, monkeypatch):
+    cfg = JointSweepConfig(output_dir=str(tmp_path), pruning=JointPruningConfig(retention=0.95))
+    cfg.model.device = "cpu"
+
+    def make_optimizer():
+        opt = JointIncrementalOptimizer(cfg)
+        opt.model = DummyModel(num_layers=3, hidden_size=4, intermediate_size=8)
+        opt.baseline_accuracy = 0.8
+        opt.baseline_loss = 1.0
+        opt.baseline_params = sum(p.numel() for p in opt.model.parameters())
+        return opt
+
+    first = make_optimizer()
+    candidate = JointCandidate(candidate_type="block_only", block_idx=1, plan=None, estimated_params_removed=1)
+    monkeypatch.setattr(first, "_propose_candidates", lambda: {"block_only": candidate})
+    monkeypatch.setattr(
+        "prunequest.sweep.optimizer.ProxyScreeningEvaluator.evaluate_loss",
+        lambda *a, **kw: SimpleNamespace(loss=10.0),
+    )
+    first.optimize(max_iterations=1, resume=False)
+
+    resumed = make_optimizer()
+    seen = []
+
+    def observe():
+        seen.append((resumed.failed_block_indices.copy(), resumed.consecutive_block_failures))
+        return {}
+
+    monkeypatch.setattr(resumed, "_propose_candidates", observe)
+    resumed.optimize(max_iterations=2, resume=True)
+    assert seen == [({1}, 1)]
+    assert resumed.tracker.records[-1]["block_idx"] == 1
+    assert resumed.tracker.get_latest_accepted() is None
+
+
+def test_resume_remaps_failed_layer_indices_after_accepted_block(tmp_path):
+    cfg = JointSweepConfig(output_dir=str(tmp_path))
+    opt = JointIncrementalOptimizer(cfg)
+    for trial_id, parent_id, status, idx in [
+        ("first_failure", "baseline", "rejected_retention", 3),
+        ("accepted", "baseline", "accepted", 1),
+        ("last_failure", "accepted", "rejected_screen", 0),
+    ]:
+        opt.tracker.log_trial({
+            "trial_id": trial_id, "parent_id": parent_id, "action_type": "block_only", "status": status,
+            "block_idx": idx,
+        })
+    resumed = JointIncrementalOptimizer(cfg)
+    resumed._restore_block_history("accepted")
+    assert resumed.failed_block_indices == {0, 2}
+    assert resumed.consecutive_block_failures == 1
+
+
+@pytest.mark.parametrize(("limit", "attempted"), [(1, [0]), (2, [0, 1])])
+def test_block_retry_limit_tries_a_different_layer(tmp_path, monkeypatch, limit, attempted):
+    cfg = JointSweepConfig(
+        output_dir=str(tmp_path),
+        pruning=JointPruningConfig(min_remaining_layers=2, max_consecutive_block_failures=limit),
+    )
+    cfg.model.device = "cpu"
+    opt = JointIncrementalOptimizer(cfg)
+    opt.model = DummyModel(num_layers=4, hidden_size=4, intermediate_size=8)
+    opt.baseline_accuracy = 0.8
+    opt.baseline_loss = 1.0
+    opt.baseline_params = sum(p.numel() for p in opt.model.parameters())
+    opt.cached_block_scores = [{"layer_idx": i, "score": i / 10} for i in range(4)]
+    monkeypatch.setattr(opt, "_refresh_profiles", lambda: None)
+    monkeypatch.setattr(
+        "prunequest.sweep.optimizer.ProxyScreeningEvaluator.evaluate_loss",
+        lambda *a, **kw: SimpleNamespace(loss=10.0),
+    )
+    monkeypatch.setattr("prunequest.sweep.optimizer.CheckpointValidator.validate", lambda *a, **kw: (True, "OK"))
+
+    opt.optimize(max_iterations=3, resume=False)
+
+    trials = [r for r in opt.tracker.records if r["action_type"] == "block_only"]
+    assert [r["block_idx"] for r in trials] == attempted
+    assert opt.failed_block_indices == set(attempted)
+    assert opt.consecutive_block_failures == limit
+    assert opt.block_pruning_exhausted
+    assert len(opt.model.model.layers) == 4
+
+
+def test_joint_retry_limit_config_round_trip(tmp_path):
+    from pydantic import ValidationError
+
+    assert JointPruningConfig().max_consecutive_block_failures == 2
+    with pytest.raises(ValidationError, match="max_consecutive_block_failures"):
+        JointPruningConfig(max_consecutive_block_failures=0)
+
+    cfg = JointSweepConfig(pruning=JointPruningConfig(max_consecutive_block_failures=1))
+    path = str(tmp_path / "joint.yaml")
+    cfg.to_yaml(path)
+    assert JointSweepConfig.from_yaml(path).pruning.max_consecutive_block_failures == 1
+
+
+def test_tracker_recovers_evaluation_counts_without_frontier_pollution(tmp_path):
+    tracker = JointExperimentTracker(str(tmp_path))
+    for trial_id, action, status, params, accuracy in [
+        ("baseline", "baseline", "accepted", 1000, 0.8),
+        ("joint", "joint", "accepted", 800, 0.79),
+        ("screened", "block_only", "rejected_screen", 600, 0.0),
+        ("validated", "block_only", "rejected_retention", 500, 0.7),
+    ]:
+        tracker.log_trial({
+            "trial_id": trial_id, "action_type": action, "status": status,
+            "params_after": params, "accuracy": accuracy,
+        })
+    reloaded = JointExperimentTracker(str(tmp_path))
+    metrics = reloaded.get_summary_metrics()
+    assert metrics["total_trials"] == 4
+    assert metrics["accepted_trials"] == 2
+    assert metrics["full_evaluations_executed"] == 3
+    assert metrics["evaluations_saved_by_joint"] == 1
+    assert metrics["evaluations_saved_by_screening"] == 1
+    assert metrics["pareto_points"] == 2
+    assert {r["trial_id"] for r in reloaded.pareto_frontier} == {"baseline", "joint"}

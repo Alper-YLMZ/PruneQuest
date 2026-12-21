@@ -141,7 +141,7 @@ class JointIncrementalOptimizer:
         self.total_blocks_removed: int = 0
         self.consecutive_block_failures: int = 0
         self.block_pruning_exhausted: bool = False
-        self.failed_block_indices: set = set()
+        self.failed_block_indices: set[int] = set()
         self.active_channels: Dict[int, List[int]] = {}
 
     def _evaluate_benchmark(self) -> EvaluationResult:
@@ -296,6 +296,7 @@ class JointIncrementalOptimizer:
                     continue
             aligned_scores[l_idx] = score_vec
         self.cached_flap_scores = aligned_scores
+        self.profiles_valid = True
 
     def _save_joint_state(self, ckpt_path: Optional[str]) -> None:
         """Persist exact surviving layer/channel mappings alongside accepted checkpoint (#77)."""
@@ -327,7 +328,50 @@ class JointIncrementalOptimizer:
         raw_channels = state.get("active_channels") or {}
         self.active_channels = {int(k): list(v) for k, v in raw_channels.items()}
         return True
-        self.profiles_valid = True
+
+    def _record_block_failure(self, block_idx: Optional[int]) -> None:
+        """Count one failure per rejected layer in the current streak."""
+        if block_idx is not None:
+            if block_idx in self.failed_block_indices:
+                return
+            self.failed_block_indices.add(block_idx)
+        self.consecutive_block_failures += 1
+        self.block_pruning_exhausted = (
+            self.consecutive_block_failures >= self.config.pruning.max_consecutive_block_failures
+        )
+
+    def _record_block_removal(self, block_idx: Optional[int]) -> None:
+        """Retain failures for surviving layers in their new coordinates."""
+        if block_idx is None:
+            # Old records do not identify the removed layer.
+            self.failed_block_indices.clear()
+        else:
+            self.failed_block_indices = {
+                i - (i > block_idx) for i in self.failed_block_indices if i != block_idx
+            }
+        self.consecutive_block_failures = 0
+        self.block_pruning_exhausted = False
+
+    def _restore_block_history(self, checkpoint_id: str) -> None:
+        """Replay logged rejections through and after the checkpoint we can load."""
+        self.failed_block_indices.clear()
+        self.consecutive_block_failures = 0
+        self.block_pruning_exhausted = False
+        at_checkpoint = checkpoint_id == "baseline"
+        for record in self.tracker.records:
+            if record.get("trial_id") == checkpoint_id and checkpoint_id != "baseline":
+                at_checkpoint = True
+            elif at_checkpoint and record.get("parent_id") != checkpoint_id:
+                # Ignore later branches whose accepted checkpoints are unavailable.
+                continue
+            elif at_checkpoint and record.get("status") == "accepted":
+                continue
+            if record.get("action_type") not in ("block", "block_only", "joint"):
+                continue
+            if record.get("status") == "accepted":
+                self._record_block_removal(record.get("block_idx"))
+            elif record.get("status") in ("rejected_screen", "rejected_retention", "rejected"):
+                self._record_block_failure(record.get("block_idx"))
 
     def _propose_candidates(self) -> Dict[str, JointCandidate]:
         """
@@ -570,20 +614,6 @@ class JointIncrementalOptimizer:
                             plan = PruningAllocator.allocate_uniform(std_scores, resumed_flap_ratio)
                         self.active_channels = {l_idx: list(plan.keep_indices[l_idx]) for l_idx in plan.keep_indices}
 
-                # #74: Reconstruct trailing block-pruning state chronologically (resets after accepted block/joint moves)
-                consec_failures = 0
-                exhausted = False
-                for r in self.tracker.records:
-                    if r.get("action_type") in ("block", "block_only", "joint"):
-                        if r.get("status") == "accepted":
-                            consec_failures = 0
-                            exhausted = False
-                        else:
-                            consec_failures += 1
-                            exhausted = True
-                self.consecutive_block_failures = consec_failures
-                self.block_pruning_exhausted = exhausted
-
                 # Load checkpoint weights onto device
                 del self.model
                 clean_gpu_memory(dev)
@@ -595,15 +625,22 @@ class JointIncrementalOptimizer:
                     trust_remote_code=False,
                 )
                 self.model.eval()
+                self.profiles_valid = False
                 if self.adapter is not None:
                     self.adapter.model = self.model
 
+                self._restore_block_history(parent_id)
                 console.print(
                     f"   [green]✔ State Restored:[/green] Iteration: {iteration} | "
                     f"Active Layers: {len(JointStateManager.get_layers(self.model))} | "
                     f"Cumulative FLAP: {self.total_flap_ratio_applied * 100:.2f}% | "
                     f"Block Pruning Exhausted: {self.block_pruning_exhausted}\n"
                 )
+
+            else:
+                self._restore_block_history(parent_id)
+            # Avoid replaying logged trial IDs, including runs with no accepted prune.
+            iteration = max([iteration, *(r.get("iteration") or 0 for r in self.tracker.records)])
 
         while iteration < iters_limit:
             check_cancelled(self.cancel_check)
@@ -731,18 +768,21 @@ class JointIncrementalOptimizer:
                     else:
                         console.print(f"   [red]✘ Rejected by Screening:[/red] Loss {screen_res.loss} is invalid or exceeds threshold {loss_thresh:.4f} (saving expensive GSM8K evaluation)")
                     self.tracker.record_screening_rejection_savings()
+                    screened_params = sum(p.numel() for p in self.model.parameters())
                     self.tracker.log_trial({
                         "trial_id": f"iter_{iteration}_joint_screen_reject",
                         "iteration": iteration,
                         "action_type": "joint",
+                        "block_idx": joint_cand.block_idx,
                         "parent_id": parent_id,
-                        "params_before": sum(p.numel() for p in parent_snapshot["layers_list"][0].parameters()) * len(parent_snapshot["layers_list"]),
-                        "params_after": sum(p.numel() for p in self.model.parameters()),
-                        "params_removed": joint_cand.estimated_params_removed,
-                        "param_retention_pct": (sum(p.numel() for p in self.model.parameters()) / self.baseline_params) * 100.0,
+                        "params_before": current_model_params,
+                        "params_after": screened_params,
+                        "params_removed": current_model_params - screened_params,
+                        "param_retention_pct": (screened_params / self.baseline_params) * 100.0,
                         "screening_loss": screen_res.loss if screen_res.loss is not None and math.isfinite(screen_res.loss) else None,
                         "accuracy": 0.0,
                         "accuracy_retention_pct": 0.0,
+                        "stage": "screening",
                         "status": "rejected_screen",
                         "rejection_reason": joint_reason,
                     })
@@ -771,8 +811,7 @@ class JointIncrementalOptimizer:
                         },
                         cancel_check=self.cancel_check,
                     )
-                    if joint_cand.block_idx is not None:
-                        self.failed_block_indices.add(joint_cand.block_idx)
+                    self._record_block_failure(joint_cand.block_idx)
 
             # ================= LEVEL 3: VALIDATION =================
             if joint_passed_screen and joint_cand is not None:
@@ -815,10 +854,10 @@ class JointIncrementalOptimizer:
                     self.tracker.record_joint_evaluation_savings()
                     self.total_blocks_removed += 1
                     self.total_flap_ratio_applied += joint_cand.flap_ratio
-                    self.consecutive_block_failures = 0
+                    self._record_block_removal(joint_cand.block_idx)
                     self.profiles_valid = False  # Invalidate cached profile due to block deletion
 
-                    curr_params = sum(p.numel() for p in self.model.parameters())
+                    curr_params = curr_params_val
                     total_removed = self.baseline_params - curr_params
                     total_pct = (total_removed / self.baseline_params) * 100.0
 
@@ -867,10 +906,11 @@ class JointIncrementalOptimizer:
                         "trial_id": f"iter_{iteration}_joint",
                         "iteration": iteration,
                         "action_type": "joint",
+                        "block_idx": joint_cand.block_idx,
                         "parent_id": parent_id,
-                        "params_before": sum(p.numel() for p in parent_snapshot["layers_list"][0].parameters()) * len(parent_snapshot["layers_list"]),
+                        "params_before": current_model_params,
                         "params_after": curr_params,
-                        "params_removed": total_removed,
+                        "params_removed": current_model_params - curr_params,
                         "param_retention_pct": (curr_params / self.baseline_params) * 100.0,
                         "screening_loss": screen_res.loss,
                         "accuracy": eval_res.accuracy,
@@ -914,25 +954,23 @@ class JointIncrementalOptimizer:
                         },
                         cancel_check=self.cancel_check,
                     )
-                    if joint_cand.block_idx is not None:
-                        self.failed_block_indices.add(joint_cand.block_idx)
-                        self.consecutive_block_failures += 1
-                        self.block_pruning_exhausted = True
-                        console.print("   [bold red]Block Pruning Locked:[/bold red] Layer removal exceeded retention threshold. Locking block pruning (0 layers removed).")
+                    self._record_block_failure(joint_cand.block_idx)
 
                     self.tracker.log_trial({
                         "trial_id": f"iter_{iteration}_joint_eval_reject",
                         "iteration": iteration,
                         "action_type": "joint",
+                        "block_idx": joint_cand.block_idx,
                         "parent_id": parent_id,
-                        "params_before": sum(p.numel() for p in parent_snapshot["layers_list"][0].parameters()) * len(parent_snapshot["layers_list"]),
-                        "params_after": sum(p.numel() for p in self.model.parameters()),
-                        "params_removed": joint_cand.estimated_params_removed,
-                        "param_retention_pct": (sum(p.numel() for p in self.model.parameters()) / self.baseline_params) * 100.0,
+                        "params_before": current_model_params,
+                        "params_after": curr_params_val,
+                        "params_removed": current_model_params - curr_params_val,
+                        "param_retention_pct": (curr_params_val / self.baseline_params) * 100.0,
                         "screening_loss": screen_res.loss,
                         "accuracy": eval_res.accuracy,
                         "accuracy_retention_pct": retention_pct,
                         "status": "rejected_retention",
+                        "elapsed_time_sec": eval_res.total_time_sec,
                         "rejection_reason": f"Retention {retention_pct:.1f}% below target {self.config.pruning.retention*100:.1f}%",
                     })
 
@@ -943,7 +981,11 @@ class JointIncrementalOptimizer:
                     alternatives.append(candidates["flap_only"])
                 if "attention_only" in candidates:
                     alternatives.append(candidates["attention_only"])
-                if "block_only" in candidates and not self.block_pruning_exhausted:
+                if (
+                    "block_only" in candidates
+                    and not self.block_pruning_exhausted
+                    and candidates["block_only"].block_idx not in self.failed_block_indices
+                ):
                     alternatives.append(candidates["block_only"])
 
                 if joint_cand is not None:
@@ -1022,8 +1064,18 @@ class JointIncrementalOptimizer:
                         max_length=self.config.calibration.max_length,
                     )
                     loss_thresh = self._get_screening_loss_threshold()
-
                     alt_loss_finite = alt_screen.loss is not None and math.isfinite(alt_screen.loss)
+                    trial = {
+                        "trial_id": alt_id,
+                        "iteration": iteration,
+                        "action_type": alt.candidate_type,
+                        "block_idx": alt.block_idx,
+                        "parent_id": parent_id,
+                        "operation_description": alt_desc,
+                        "params_before": current_model_params,
+                        "screening_loss": alt_screen.loss if alt_loss_finite else None,
+                    }
+
                     if not alt_loss_finite or alt_screen.loss > loss_thresh:
                         alt_reason = (
                             f"Screening loss {alt_screen.loss:.3f} exceeded threshold {loss_thresh:.3f}"
@@ -1047,7 +1099,18 @@ class JointIncrementalOptimizer:
                         else:
                             console.print(f"      [red]✘ Rejected by Screening:[/red] Loss {alt_screen.loss} is invalid or exceeds threshold {loss_thresh:.4f}")
                         self.tracker.record_screening_rejection_savings()
+                        params_after = sum(p.numel() for p in self.model.parameters())
                         JointStateManager.restore_state(self.model, parent_snapshot, active_channels_ref=self.active_channels)
+                        self.tracker.log_trial({
+                            **trial,
+                            "params_after": params_after,
+                            "params_removed": current_model_params - params_after,
+                            "param_retention_pct": params_after / self.baseline_params * 100.0,
+                            "accuracy_retention_pct": 0.0,
+                            "stage": "screening",
+                            "status": "rejected_screen",
+                            "rejection_reason": alt_reason,
+                        })
                         emit_event(
                             self.event_bus,
                             EventCategory.CANDIDATE_REJECTED,
@@ -1072,11 +1135,7 @@ class JointIncrementalOptimizer:
                             cancel_check=self.cancel_check,
                         )
                         if alt.candidate_type == "block_only":
-                            self.consecutive_block_failures += 1
-                            if alt.block_idx is not None:
-                                self.failed_block_indices.add(alt.block_idx)
-                            self.block_pruning_exhausted = True
-                            console.print("      [bold red]Block Pruning Locked:[/bold red] Layer removal exceeded screening threshold.")
+                            self._record_block_failure(alt.block_idx)
                         continue
 
                     emit_event(
@@ -1128,10 +1187,10 @@ class JointIncrementalOptimizer:
                     )
 
                     if alt_passed_val:
-                        curr_params = sum(p.numel() for p in self.model.parameters())
+                        curr_params = alt_curr_params
                         if alt.candidate_type == "block_only":
                             self.total_blocks_removed += 1
-                            self.consecutive_block_failures = 0
+                            self._record_block_removal(alt.block_idx)
                             self.profiles_valid = False  # Invalidate profiles
                         elif alt.candidate_type == "flap_only":
                             self.total_flap_ratio_applied += alt.flap_ratio
@@ -1182,10 +1241,11 @@ class JointIncrementalOptimizer:
                             "trial_id": f"iter_{iteration}_{alt.candidate_type}",
                             "iteration": iteration,
                             "action_type": alt.candidate_type,
+                            "block_idx": alt.block_idx,
                             "parent_id": parent_id,
-                            "params_before": sum(p.numel() for p in parent_snapshot["layers_list"][0].parameters()) * len(parent_snapshot["layers_list"]),
+                            "params_before": current_model_params,
                             "params_after": curr_params,
-                            "params_removed": total_removed,
+                            "params_removed": current_model_params - curr_params,
                             "param_retention_pct": (curr_params / self.baseline_params) * 100.0,
                             "screening_loss": alt_screen.loss,
                             "accuracy": alt_eval.accuracy,
@@ -1205,8 +1265,19 @@ class JointIncrementalOptimizer:
                             f"(Retention: [red]{retention_pct:.2f}%[/red] < Target: {self.config.pruning.retention * 100:.1f}%)"
                         )
                         console.print("      [cyan]↺ Transactional Rollback:[/cyan] Restored model in-memory.")
-                        # Rejection of alternative
+                        reason = f"Retention {retention_pct:.1f}% below target {self.config.pruning.retention * 100:.1f}%"
                         JointStateManager.restore_state(self.model, parent_snapshot, active_channels_ref=self.active_channels)
+                        self.tracker.log_trial({
+                            **trial,
+                            "params_after": alt_curr_params,
+                            "params_removed": current_model_params - alt_curr_params,
+                            "param_retention_pct": alt_curr_params / self.baseline_params * 100.0,
+                            "accuracy": alt_eval.accuracy,
+                            "accuracy_retention_pct": retention_pct,
+                            "status": "rejected_retention",
+                            "rejection_reason": reason,
+                            "elapsed_time_sec": alt_eval.total_time_sec,
+                        })
                         emit_event(
                             self.event_bus,
                             EventCategory.CANDIDATE_REJECTED,
@@ -1214,7 +1285,7 @@ class JointIncrementalOptimizer:
                             {
                                 "candidate_index": iteration,
                                 "candidate_id": alt_id,
-                                "reason": f"Retention {retention_pct:.1f}% below target {self.config.pruning.retention*100:.1f}%",
+                                "reason": reason,
                                 "operation_description": alt_desc,
                             },
                             cancel_check=self.cancel_check,
@@ -1231,11 +1302,7 @@ class JointIncrementalOptimizer:
                             cancel_check=self.cancel_check,
                         )
                         if alt.candidate_type == "block_only":
-                            self.consecutive_block_failures += 1
-                            if alt.block_idx is not None:
-                                self.failed_block_indices.add(alt.block_idx)
-                            self.block_pruning_exhausted = True
-                            console.print("      [bold red]Block Pruning Locked:[/bold red] Layer removal exceeded retention threshold.")
+                            self._record_block_failure(alt.block_idx)
 
                 # If all alternatives failed in this step -> Adaptive step reduction
                 if not iteration_committed:
@@ -1246,10 +1313,6 @@ class JointIncrementalOptimizer:
                         f"\n   [bold magenta]Adaptive Step Halving:[/bold magenta] "
                         f"All candidates at {old_step:.2f}% exceeded threshold. Halving FLAP step to [yellow]{new_step:.2f}%[/yellow] for next iteration."
                     )
-                    if self.consecutive_block_failures >= 1:
-                        self.block_pruning_exhausted = True
-                        console.print("   [bold red]Block Pruning Locked:[/bold red] Layer removal exceeded threshold. No further layers will be removed.")
-
                     if self.current_flap_ratio < self.config.pruning.minimum_flap_ratio and self.block_pruning_exhausted:
                         stopping_reason = "retention_boundary_reached"
                         console.print("[yellow]Reached minimum FLAP ratio and block pruning exhausted. Stopping search.[/yellow]")
