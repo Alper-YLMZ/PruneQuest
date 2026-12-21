@@ -10,6 +10,16 @@ export default function ReportMarkdown({ source }: { source: string }) {
       [&_code]:break-words [&_pre]:overflow-x-auto [&_pre]:rounded-lg [&_pre]:bg-stone-900 [&_pre]:p-3 [&_pre]:text-stone-100">
       <Markdown
         remarkPlugins={[remarkGfm]}
+        remarkRehypeOptions={{
+          handlers: {
+            html(_state, node, parent) {
+              // The report generator flattens multiline cells with literal <br> tags.
+              if (parent?.type === 'tableCell' && node.value === '<br>') {
+                return { type: 'element', tagName: 'br', properties: {}, children: [] };
+              }
+            },
+          },
+        }}
         skipHtml
         components={{
           h1: ({ children }) => <h3>{children}</h3>,

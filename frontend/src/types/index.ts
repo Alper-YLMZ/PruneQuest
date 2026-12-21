@@ -175,7 +175,7 @@ export interface RunDetailItem {
   baseline_accuracy: number;
   final_accuracy: number;
   accuracy_retention_pct: number;
-  best_checkpoint?: string;
+  best_checkpoint?: string | null;
   reload_verified: boolean;
   elapsed_time_sec: number;
   created_at: string;

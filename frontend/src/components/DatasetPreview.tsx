@@ -47,6 +47,7 @@ export function DatasetPreview({ input, onValidationChange }: DatasetPreviewProp
   }
 
   async function runValidation() {
+    request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
     setValidationError(null);
